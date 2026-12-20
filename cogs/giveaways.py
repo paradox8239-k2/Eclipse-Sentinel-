@@ -1591,7 +1591,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
         prefixes = getattr(self.bot, "prefixes", {})
         prefix = prefixes.get(message.guild.id)
         if prefix is None:
-            prefix = _get_cfg(self.bot, message.guild.id, "prefix", "b2!")
+            prefix = _get_cfg(self.bot, message.guild.id, "prefix", "pr!")
         if prefix and message.content.startswith(prefix):
             return
 

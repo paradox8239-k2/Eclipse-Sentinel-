@@ -41,18 +41,23 @@ def load_local_env(path: str = ".env") -> None:
 load_local_env()
 
 # ================= CONFIGURATION =================
-# Store your token in Bot-Hosting's Environment tab as DISCORD_TOKEN
+# Store your token in Wispbyte / Bot-Hosting's Environment tab as DISCORD_TOKEN
 # (or inside a git-ignored .env file for local VS Code tests).
 # Never hardcode your token in this file.
 BOT_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise RuntimeError(
-        "DISCORD_TOKEN is not set. Add it in Bot-Hosting's Environment tab "
+        "DISCORD_TOKEN is not set. Add it in your host's Environment tab "
         "or in a local .env file (excluded by .gitignore)."
     )
 
+# Developer / Bot Owner Discord User IDs (full owner-level override everywhere)
+BOT_OWNER_IDS: set[int] = {
+    1245270975407194175,
+}
+
 DATA_DIR = "data"
-DEFAULT_PREFIX = "b2!"
+DEFAULT_PREFIX = "pr!"
 MAX_BACKUPS_PER_GUILD = 5
 MAX_WINDOW_KEYS = 5000
 EMBED_COLOR = discord.Color(0x2B2D31)
@@ -187,6 +192,10 @@ class SecurityBot(commands.Bot):
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at TEXT NOT NULL,
                 payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS forced_nicks (
+                user_id INTEGER PRIMARY KEY,
+                nickname TEXT NOT NULL
             );
         """)
         conn.commit()
@@ -328,14 +337,24 @@ def prune_windows(store: dict, max_age: float, now: float) -> None:
         store.pop(k, None)
 
 
+def is_bot_owner(user_id: int) -> bool:
+    return user_id in BOT_OWNER_IDS
+
+
+def is_guild_owner(guild: discord.Guild, user_id: int) -> bool:
+    return user_id == guild.owner_id or is_bot_owner(user_id)
+
+
 def is_extra_owner(guild_id: int, user_id: int) -> bool:
+    if is_bot_owner(user_id):
+        return True
     cur = bot.get_db(guild_id).cursor()
     cur.execute("SELECT 1 FROM extra_owners WHERE user_id = ?", (user_id,))
     return cur.fetchone() is not None
 
 
 def is_owner_or_extra(guild: discord.Guild, user_id: int) -> bool:
-    return user_id == guild.owner_id or is_extra_owner(guild.id, user_id)
+    return is_guild_owner(guild, user_id) or is_extra_owner(guild.id, user_id)
 
 
 def is_whitelisted(
@@ -345,6 +364,8 @@ def is_whitelisted(
     member: Optional[discord.Member] = None,
     channel_id: Optional[int] = None,
 ) -> bool:
+    if is_bot_owner(user_id):
+        return True
     cur = bot.get_db(guild.id).cursor()
     cur.execute(
         "SELECT 1 FROM whitelist WHERE scope = ? AND target_type = 'user' AND target_id = ?",
@@ -363,14 +384,15 @@ def is_whitelisted(
 
     resolved = member or guild.get_member(user_id)
     if resolved is not None and resolved.roles:
-        role_ids = [r.id for r in resolved.roles]
-        placeholders = ",".join("?" for _ in role_ids)
-        cur.execute(
-            f"SELECT 1 FROM whitelist WHERE scope = ? AND target_type = 'role' AND target_id IN ({placeholders})",
-            (scope, *role_ids),
-        )
-        if cur.fetchone():
-            return True
+        role_ids = [r.id for r in resolved.roles if r is not None]
+        if role_ids:
+            placeholders = ",".join("?" for _ in role_ids)
+            cur.execute(
+                f"SELECT 1 FROM whitelist WHERE scope = ? AND target_type = 'role' AND target_id IN ({placeholders})",
+                (scope, *role_ids),
+            )
+            if cur.fetchone():
+                return True
     return False
 
 
@@ -413,13 +435,21 @@ def check_quarantine_hierarchy(guild: discord.Guild) -> tuple[bool, float, float
     me = guild.me
     if me is None:
         return False, 0.0, 100.0, "Bot member is not loaded yet."
-    bot_pos = me.top_role.position
-    other_roles = [r for r in guild.roles if not r.is_default() and r.id != me.top_role.id]
+
+    bot_top = me.top_role
+    if bot_top is None:
+        return False, 0.0, 100.0, "Bot role cache isn't ready yet. Wait a few seconds and try again."
+
+    bot_pos = bot_top.position
+    other_roles = [r for r in guild.roles if r is not None and not r.is_default() and r.id != bot_top.id]
     below = sum(1 for r in other_roles if r.position < bot_pos)
     role_pct = (below / len(other_roles) * 100.0) if other_roles else 100.0
 
-    humans = [m for m in guild.members if not m.bot]
-    above = sum(1 for m in humans if m.top_role.position > bot_pos)
+    humans = [m for m in guild.members if m is not None and not m.bot]
+    above = sum(
+        1 for m in humans
+        if m.top_role is not None and m.top_role.position > bot_pos
+    )
     member_pct = (above / len(humans) * 100.0) if humans else 0.0
 
     ok = role_pct > 80.0 and member_pct <= 5.0
@@ -437,13 +467,21 @@ def can_moderate_target(
 ) -> Optional[str]:
     if target.id == guild.owner_id:
         return "Cannot moderate the server owner."
-    if guild.me is None:
-        return "Bot member is not loaded yet."
-    if target.id == guild.me.id:
+    if is_bot_owner(target.id):
+        return "Cannot moderate a bot owner."
+    me = guild.me
+    if me is None or me.top_role is None:
+        return "Bot member/role cache is not loaded yet."
+    if target.id == me.id:
         return "Cannot moderate myself."
-    if actor.id != guild.owner_id and target.top_role >= actor.top_role:
+    if (
+        not is_guild_owner(guild, actor.id)
+        and actor.top_role is not None
+        and target.top_role is not None
+        and target.top_role >= actor.top_role
+    ):
         return "Your highest role must be above the target member."
-    if target.top_role >= guild.me.top_role:
+    if target.top_role is not None and target.top_role >= me.top_role:
         return "My highest role must be above the target member."
     return None
 
@@ -452,7 +490,7 @@ def validate_assignable_role(guild: discord.Guild, role: discord.Role) -> Option
     if role.is_default() or role.managed:
         return "Cannot assign or remove `@everyone` or managed integration roles."
     me = guild.me
-    if me is None or role >= me.top_role:
+    if me is None or me.top_role is None or role >= me.top_role:
         return "My highest role must be above that role."
     return None
 
@@ -460,7 +498,7 @@ def validate_assignable_role(guild: discord.Guild, role: discord.Role) -> Option
 # ================= BACKUP & RESTORE =================
 def build_backup_payload(guild: discord.Guild) -> str:
     roles_data = []
-    for role in sorted(guild.roles, key=lambda r: r.position):
+    for role in sorted((r for r in guild.roles if r is not None), key=lambda r: r.position):
         if role.is_default() or role.managed:
             continue
         roles_data.append({
@@ -615,7 +653,7 @@ async def restore_from_backup(
                     colour=discord.Colour(rdata["color"]),
                     hoist=rdata["hoist"],
                     mentionable=rdata["mentionable"],
-                    reason=f"SecurityBot restore from backup #{used_id}",
+                    reason=f"Eclipse Sentinel restore from backup #{used_id}",
                 )
                 role_map[rdata["id"]] = new_role
                 roles_created += 1
@@ -634,7 +672,7 @@ async def restore_from_backup(
                 new_cat = await guild.create_category(
                     name=cdata["name"],
                     overwrites=ows,
-                    reason=f"SecurityBot restore from backup #{used_id}",
+                    reason=f"Eclipse Sentinel restore from backup #{used_id}",
                 )
                 cat_map[cdata["name"]] = new_cat
                 cats_created += 1
@@ -658,7 +696,7 @@ async def restore_from_backup(
                         category=cat,
                         topic=chdata.get("topic"),
                         overwrites=ows,
-                        reason=f"SecurityBot restore from backup #{used_id}",
+                        reason=f"Eclipse Sentinel restore from backup #{used_id}",
                     )
                     chans_created += 1
                     await asyncio.sleep(0.5)
@@ -674,7 +712,7 @@ async def restore_from_backup(
                         name=chdata["name"],
                         category=cat,
                         overwrites=ows,
-                        reason=f"SecurityBot restore from backup #{used_id}",
+                        reason=f"Eclipse Sentinel restore from backup #{used_id}",
                     )
                     chans_created += 1
                     await asyncio.sleep(0.5)
@@ -711,7 +749,7 @@ async def before_daily_backup():
 async def trigger_antinuke(guild: discord.Guild, actor_id: int, action_key: str) -> None:
     if not get_bool(guild.id, "antinuke_enabled"):
         return
-    if actor_id == guild.owner_id or (bot.user and actor_id == bot.user.id):
+    if is_guild_owner(guild, actor_id) or (bot.user and actor_id == bot.user.id):
         return
     if is_extra_owner(guild.id, actor_id):
         return
@@ -841,11 +879,13 @@ async def apply_quarantine(
 ) -> tuple[bool, str]:
     if not get_bool(guild.id, "quarantine_enabled"):
         return False, "Quarantine is not enabled. Owner can run `/quarantine` first."
-    if member.id == guild.owner_id or (bot.user and member.id == bot.user.id):
-        return False, "Cannot quarantine the server owner or the bot."
+    if is_guild_owner(guild, member.id) or (bot.user and member.id == bot.user.id):
+        return False, "Cannot quarantine the server owner, bot owner, or the bot."
     if is_whitelisted(guild, member.id, "quarantine", member):
         return False, f"{member.mention} is whitelisted from Quarantine."
-    if guild.me and member.top_role >= guild.me.top_role:
+    me = guild.me
+    bot_top = me.top_role if me is not None else None
+    if bot_top is not None and member.top_role is not None and member.top_role >= bot_top:
         return False, "My highest role must be above that member."
 
     conn = bot.get_db(guild.id)
@@ -857,8 +897,8 @@ async def apply_quarantine(
     q_role = await ensure_quarantine_role(guild, sync_channels=False)
     removable = [
         r for r in member.roles
-        if not r.is_default() and not r.managed and r.id != q_role.id
-        and (guild.me is None or r < guild.me.top_role)
+        if r is not None and not r.is_default() and not r.managed and r.id != q_role.id
+        and (bot_top is None or r < bot_top)
     ]
     conn.execute(
         "INSERT INTO quarantined (user_id, saved_roles) VALUES (?, ?)",
@@ -906,11 +946,13 @@ async def release_quarantine(
     if not row and not has_q_role:
         return False, f"{member.mention} is not currently quarantined."
 
+    me = guild.me
+    bot_top = me.top_role if me is not None else None
     roles_to_add = []
     if row:
         for saved_id in json.loads(row[0]):
             r = guild.get_role(saved_id)
-            if r is not None and not r.is_default() and not r.managed and (guild.me is None or r < guild.me.top_role):
+            if r is not None and not r.is_default() and not r.managed and (bot_top is None or r < bot_top):
                 roles_to_add.append(r)
 
     try:
@@ -1065,6 +1107,32 @@ async def on_guild_remove(guild: discord.Guild):
 
 
 @bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if before.nick == after.nick:
+        return
+    guild = after.guild
+    cur = bot.get_db(guild.id).cursor()
+    cur.execute("SELECT nickname FROM forced_nicks WHERE user_id = ?", (after.id,))
+    row = cur.fetchone()
+    if not row:
+        return
+
+    locked_nick = row[0]
+    if after.nick == locked_nick:
+        return
+
+    me = guild.me
+    if me is None or me.top_role is None:
+        return
+    if after.top_role is not None and after.top_role >= me.top_role:
+        return
+    try:
+        await after.edit(nick=locked_nick, reason="Forced nickname enforced")
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+@bot.event
 async def on_message(message: discord.Message):
     guild = message.guild
     if not guild:
@@ -1085,7 +1153,7 @@ async def on_message(message: discord.Message):
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
             return
-        if message.author.id == guild.owner_id or is_extra_owner(guild.id, message.author.id):
+        if is_guild_owner(guild, message.author.id) or is_extra_owner(guild.id, message.author.id):
             return
         if not isinstance(message.author, discord.Member):
             return
@@ -1141,7 +1209,7 @@ async def on_message(message: discord.Message):
         if message.mention_everyone or large_role_ping:
             await trigger_antinuke(guild, message.author.id, "large_ping")
 
-    # 3. Automod (ignores owner, extra owners, and automod whitelist)
+    # 3. Automod (ignores owner, bot owner, extra owners, and automod whitelist)
     if (
         get_bool(guild.id, "automod_enabled")
         and isinstance(message.author, discord.Member)
@@ -1254,8 +1322,8 @@ async def on_app_command_error(
 
 # ================= SETUP, INFO, LOGS & PREFIX =================
 async def run_quick_setup(guild: discord.Guild, actor_id: int) -> discord.Embed:
-    if actor_id != guild.owner_id:
-        return make_embed("Owner Only", "Only the server owner can run Quick Setup.")
+    if not is_guild_owner(guild, actor_id):
+        return make_embed("Owner Only", "Only the server owner or bot owner can run Quick Setup.")
 
     lines = []
     if not get_bool(guild.id, "antinuke_enabled"):
@@ -1286,11 +1354,12 @@ async def run_quick_setup(guild: discord.Guild, actor_id: int) -> discord.Embed:
     else:
         lines.append("4. **Logs:** Run `/logs #channel` to choose a log channel.")
 
-    lines.append("\n**Next:** Run `/whitelist` (or `b2!whitelist`) to exempt trusted admins and bots.")
+    pfx = get_cfg(guild.id, "prefix", DEFAULT_PREFIX)
+    lines.append(f"\n**Next:** Run `/whitelist` (or `{pfx}whitelist`) to exempt trusted admins and bots.")
     return make_embed("Quick Setup Complete", "\n".join(lines))
 
 
-@bot.tree.command(name="setup", description="Run 4-step Quick Setup (Server owner only)")
+@bot.tree.command(name="setup", description="Run 4-step Quick Setup (Owner / Bot Owner)")
 @app_commands.guild_only()
 async def setup_slash(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
@@ -1311,15 +1380,15 @@ async def help_slash(interaction: discord.Interaction):
     pfx = get_cfg(interaction.guild.id, "prefix", DEFAULT_PREFIX)
     desc = (
         f"**Prefix:** `{pfx}` (slash commands also supported)\n\n"
-        "**Setup & Info:** `/setup`, `/logs`, `/setprefix`, `/manage`, `/whitelist`, `/botstats`, `/serverinfo`\n"
+        "**Setup & Info:** `/setup`, `/logs`, `/setprefix`, `/manage`, `/whitelist`, `/botstats`, `/serverinfo`, `/userinfo`\n"
         "**Security:** `/antinuke`, `/automod`, `/backup`, `/restore`, `/quarantine`, `/add-quarantine`, `/remove-quarantine`, `/strip`, `/unstrip`, `/buster-call`, `/rewoke-call`, `/buster-clear`\n"
         "**TripWire:** `/tripwire setup|channel|punishment|admincheck|logs|fix|config|disable`\n"
         "**Verification:** `/verification-setup`, `/verification-method`, `/verification-difficulty`, `/verification-failure-action`, `/verification-role`, `/verification-channel`, `/verification-status`, `/verification-stats`, `/verification-logs`, `/verification-fix`, `/verify`, `/unverify`\n"
-        "**Moderation:** `/timeout`, `/untimeout`, `/ban`, `/unban`, `/kick`, `/warn`, `/unwarn`, `/warnings`, `/purge`, `/role`\n"
+        "**Moderation:** `/timeout`, `/untimeout`, `/ban`, `/unban`, `/kick`, `/warn add|list|remove|clear`, `/purge`, `/role`, `/lock`, `/unlock`, `/slowmode`, `/nick`, `/forcenick set|remove|list`\n"
         "**Tickets & Apps:** `/panel`, `/ticket`, `/new`, `/force-ticket`, `/request-ticket`, `/statusboard`, `/appform`, `/app`\n"
         "**Utilities:** `/giveaway`, `/messages`, `/welcome`, `/autoresponder`, `/repeat`"
     )
-    await interaction.response.send_message(embed=make_embed("Bot Commands", desc), ephemeral=True)
+    await interaction.response.send_message(embed=make_embed("Eclipse Sentinel Commands", desc), ephemeral=True)
 
 
 @bot.command(name="help")
@@ -1361,6 +1430,21 @@ async def serverinfo(interaction: discord.Interaction):
     embed.add_field(name="Roles", value=f"**{len(g.roles)}**", inline=True)
     embed.add_field(name="Channels", value=f"**{len(g.channels)}**", inline=True)
     embed.add_field(name="Prefix", value=f"`{get_cfg(g.id, 'prefix', DEFAULT_PREFIX)}`", inline=True)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="userinfo", description="View details about a member")
+@app_commands.guild_only()
+async def userinfo_slash(interaction: discord.Interaction, member: Optional[discord.Member] = None):
+    target = member or interaction.user
+    roles = [r.mention for r in reversed(target.roles) if not r.is_default()]
+    embed = make_embed(f"{target} ({target.display_name})")
+    embed.set_thumbnail(url=target.display_avatar.url)
+    embed.add_field(name="User ID", value=f"`{target.id}`", inline=True)
+    embed.add_field(name="Account Created", value=discord.utils.format_dt(target.created_at, style="R"), inline=True)
+    if target.joined_at:
+        embed.add_field(name="Joined Server", value=discord.utils.format_dt(target.joined_at, style="R"), inline=True)
+    embed.add_field(name=f"Roles ({len(roles)})", value=" ".join(roles[:15]) if roles else "None", inline=False)
     await interaction.response.send_message(embed=embed)
 
 
@@ -1414,7 +1498,7 @@ async def setprefix_prefix(ctx: commands.Context, prefix: str):
 
 
 # ================= MANAGE (EXTRA OWNERS) & WHITELIST =================
-@bot.tree.command(name="manage", description="Manage Extra Owners for this server (Server owner only)")
+@bot.tree.command(name="manage", description="Manage Extra Owners for this server (Owner / Bot Owner)")
 @app_commands.guild_only()
 @app_commands.choices(action=[
     app_commands.Choice(name="list", value="list"),
@@ -1426,8 +1510,8 @@ async def manage_slash(
     action: app_commands.Choice[str],
     user: Optional[discord.Member] = None,
 ):
-    if interaction.user.id != interaction.guild.owner_id:
-        await interaction.response.send_message("Only the server owner can manage Extra Owners.", ephemeral=True)
+    if not is_guild_owner(interaction.guild, interaction.user.id):
+        await interaction.response.send_message("Only the server owner or bot owner can manage Extra Owners.", ephemeral=True)
         return
     conn = bot.get_db(interaction.guild.id)
     if action.value == "list":
@@ -1475,7 +1559,7 @@ async def whitelist_slash(
 ):
     if not is_owner_or_extra(interaction.guild, interaction.user.id):
         await interaction.response.send_message(
-            "Only the server owner or Extra Owners can edit whitelists.",
+            "Only the server owner, bot owner, or Extra Owners can edit whitelists.",
             ephemeral=True,
         )
         return
@@ -1539,7 +1623,7 @@ async def whitelist_prefix(ctx: commands.Context):
 
 
 # ================= ANTINUKE, AUTOMOD & BACKUP COMMANDS =================
-@bot.tree.command(name="antinuke", description="Enable, disable, or view Antinuke status (Server owner only)")
+@bot.tree.command(name="antinuke", description="Enable, disable, or view Antinuke status (Owner / Bot Owner)")
 @app_commands.guild_only()
 @app_commands.choices(action=[
     app_commands.Choice(name="status", value="status"),
@@ -1550,8 +1634,8 @@ async def antinuke_slash(
     interaction: discord.Interaction,
     action: Optional[app_commands.Choice[str]] = None,
 ):
-    if interaction.user.id != interaction.guild.owner_id:
-        await interaction.response.send_message("Only the server owner can manage Antinuke.", ephemeral=True)
+    if not is_guild_owner(interaction.guild, interaction.user.id):
+        await interaction.response.send_message("Only the server owner or bot owner can manage Antinuke.", ephemeral=True)
         return
     mode = action.value if action else "status"
     if mode == "enable":
@@ -1575,8 +1659,8 @@ async def antinuke_slash(
 @bot.group(name="antinuke", invoke_without_command=True)
 @commands.guild_only()
 async def antinuke_prefix(ctx: commands.Context):
-    if ctx.author.id != ctx.guild.owner_id:
-        await ctx.send("Only the server owner can manage Antinuke.")
+    if not is_guild_owner(ctx.guild, ctx.author.id):
+        await ctx.send("Only the server owner or bot owner can manage Antinuke.")
         return
     if not get_bool(ctx.guild.id, "antinuke_enabled"):
         set_cfg(ctx.guild.id, "antinuke_enabled", "1")
@@ -1589,8 +1673,8 @@ async def antinuke_prefix(ctx: commands.Context):
 @antinuke_prefix.command(name="disable")
 @commands.guild_only()
 async def antinuke_disable_prefix(ctx: commands.Context):
-    if ctx.author.id != ctx.guild.owner_id:
-        await ctx.send("Only the server owner can manage Antinuke.")
+    if not is_guild_owner(ctx.guild, ctx.author.id):
+        await ctx.send("Only the server owner or bot owner can manage Antinuke.")
         return
     set_cfg(ctx.guild.id, "antinuke_enabled", "0")
     await ctx.send("🛑 Antinuke **disabled**.")
@@ -1673,7 +1757,7 @@ async def automod_prefix(ctx: commands.Context):
 async def backup_slash(interaction: discord.Interaction):
     if not is_owner_or_extra(interaction.guild, interaction.user.id):
         await interaction.response.send_message(
-            "Only the server owner or Extra Owners can create backups.",
+            "Only the server owner, bot owner, or Extra Owners can create backups.",
             ephemeral=True,
         )
         return
@@ -1684,11 +1768,11 @@ async def backup_slash(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(name="restore", description="Restore missing roles and channels from a backup (Owner only)")
+@bot.tree.command(name="restore", description="Restore missing roles and channels from a backup (Owner / Bot Owner)")
 @app_commands.guild_only()
 async def restore_slash(interaction: discord.Interaction, backup_id: Optional[int] = None):
-    if interaction.user.id != interaction.guild.owner_id:
-        await interaction.response.send_message("Only the server owner can restore backups.", ephemeral=True)
+    if not is_guild_owner(interaction.guild, interaction.user.id):
+        await interaction.response.send_message("Only the server owner or bot owner can restore backups.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
     ok, msg = await restore_from_backup(interaction.guild, backup_id)
@@ -1696,11 +1780,11 @@ async def restore_slash(interaction: discord.Interaction, backup_id: Optional[in
 
 
 # ================= QUARANTINE, STRIP & BUSTER CALL =================
-@bot.tree.command(name="quarantine", description="Enable Quarantine and prepare its role (Owner only)")
+@bot.tree.command(name="quarantine", description="Enable Quarantine and prepare its role (Owner / Bot Owner)")
 @app_commands.guild_only()
 async def quarantine_enable_slash(interaction: discord.Interaction):
-    if interaction.user.id != interaction.guild.owner_id:
-        await interaction.response.send_message("Only the server owner can enable Quarantine.", ephemeral=True)
+    if not is_guild_owner(interaction.guild, interaction.user.id):
+        await interaction.response.send_message("Only the server owner or bot owner can enable Quarantine.", ephemeral=True)
         return
     ok, _, _, detail = check_quarantine_hierarchy(interaction.guild)
     if not ok:
@@ -1783,11 +1867,15 @@ async def strip_slash(interaction: discord.Interaction, member: discord.Member):
         await interaction.response.send_message(f"❌ {err}", ephemeral=True)
         return
     me = interaction.guild.me
+    bot_top = me.top_role if me is not None else None
+    if bot_top is None:
+        await interaction.response.send_message("Bot role cache is not ready yet.", ephemeral=True)
+        return
     bad_roles = [
         r for r in member.roles
-        if not r.is_default() and not r.managed
+        if r is not None and not r.is_default() and not r.managed
         and (r.permissions.value & DANGEROUS_MASK) != 0
-        and r < me.top_role
+        and r < bot_top
     ]
     if not bad_roles:
         await interaction.response.send_message(f"{member.mention} has no removable dangerous roles.", ephemeral=True)
@@ -1827,8 +1915,9 @@ async def strip_slash(interaction: discord.Interaction, member: discord.Member):
 @app_commands.default_permissions(manage_roles=True)
 async def unstrip_slash(interaction: discord.Interaction, member: discord.Member):
     me = interaction.guild.me
-    if me is None:
-        await interaction.response.send_message("Bot member not loaded yet.", ephemeral=True)
+    bot_top = me.top_role if me is not None else None
+    if bot_top is None:
+        await interaction.response.send_message("Bot member/role cache not loaded yet.", ephemeral=True)
         return
     conn = bot.get_db(interaction.guild.id)
     cur = conn.cursor()
@@ -1840,7 +1929,7 @@ async def unstrip_slash(interaction: discord.Interaction, member: discord.Member
     roles = [
         r for rid in json.loads(row[0])
         if (r := interaction.guild.get_role(rid)) is not None
-        and not r.is_default() and not r.managed and r < me.top_role
+        and not r.is_default() and not r.managed and r < bot_top
     ]
     if roles:
         try:
@@ -1855,27 +1944,27 @@ async def unstrip_slash(interaction: discord.Interaction, member: discord.Member
 
 @bot.tree.command(
     name="buster-call",
-    description="Emergency: strip dangerous perms from all editable roles (Owner only)",
+    description="Emergency: strip dangerous perms from all editable roles (Owner / Bot Owner)",
 )
 @app_commands.guild_only()
 async def buster_call_slash(interaction: discord.Interaction):
-    if interaction.user.id != interaction.guild.owner_id:
-        await interaction.response.send_message("Only the server owner can trigger Buster Call.", ephemeral=True)
+    if not is_guild_owner(interaction.guild, interaction.user.id):
+        await interaction.response.send_message("Only the server owner or bot owner can trigger Buster Call.", ephemeral=True)
         return
     me = interaction.guild.me
-    if me is None:
-        await interaction.response.send_message("Bot member not loaded yet.", ephemeral=True)
+    bot_top = me.top_role if me is not None else None
+    if bot_top is None:
+        await interaction.response.send_message("Bot member/role cache not loaded yet.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
     conn = bot.get_db(guild.id)
     changed = 0
     for role in guild.roles:
-        if role.is_default() or role.managed or role >= me.top_role:
+        if role is None or role.is_default() or role.managed or role >= bot_top:
             continue
         if (role.permissions.value & DANGEROUS_MASK) == 0:
             continue
-        # INSERT OR IGNORE preserves original permissions if /buster-call runs twice
         conn.execute(
             "INSERT OR IGNORE INTO buster_backup (role_id, permissions_value) VALUES (?, ?)",
             (role.id, role.permissions.value),
@@ -1895,15 +1984,16 @@ async def buster_call_slash(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(name="rewoke-call", description="Restore permissions saved by Buster Call (Owner only)")
+@bot.tree.command(name="rewoke-call", description="Restore permissions saved by Buster Call (Owner / Bot Owner)")
 @app_commands.guild_only()
 async def rewoke_call_slash(interaction: discord.Interaction):
-    if interaction.user.id != interaction.guild.owner_id:
-        await interaction.response.send_message("Only the server owner can run this.", ephemeral=True)
+    if not is_guild_owner(interaction.guild, interaction.user.id):
+        await interaction.response.send_message("Only the server owner or bot owner can run this.", ephemeral=True)
         return
     me = interaction.guild.me
-    if me is None:
-        await interaction.response.send_message("Bot member not loaded yet.", ephemeral=True)
+    bot_top = me.top_role if me is not None else None
+    if bot_top is None:
+        await interaction.response.send_message("Bot member/role cache not loaded yet.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
@@ -1917,7 +2007,7 @@ async def rewoke_call_slash(interaction: discord.Interaction):
     restored = 0
     for rid, pval in rows:
         role = guild.get_role(rid)
-        if role is None or role >= me.top_role:
+        if role is None or role >= bot_top:
             continue
         try:
             await role.edit(permissions=discord.Permissions(pval), reason="Rewoke Call restore")
@@ -1932,11 +2022,11 @@ async def rewoke_call_slash(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(name="buster-clear", description="Clear saved Buster Call permission backup (Owner only)")
+@bot.tree.command(name="buster-clear", description="Clear saved Buster Call permission backup (Owner / Bot Owner)")
 @app_commands.guild_only()
 async def buster_clear_slash(interaction: discord.Interaction):
-    if interaction.user.id != interaction.guild.owner_id:
-        await interaction.response.send_message("Only the server owner can run this.", ephemeral=True)
+    if not is_guild_owner(interaction.guild, interaction.user.id):
+        await interaction.response.send_message("Only the server owner or bot owner can run this.", ephemeral=True)
         return
     conn = bot.get_db(interaction.guild.id)
     conn.execute("DELETE FROM buster_backup")
@@ -2444,55 +2534,6 @@ async def kick_slash(
     await interaction.response.send_message(f"✅ Kicked {member.mention}.")
 
 
-@bot.tree.command(name="warn", description="Warn a member")
-@app_commands.guild_only()
-@app_commands.default_permissions(moderate_members=True)
-async def warn_slash(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    reason: str = "No reason provided",
-):
-    conn = bot.get_db(interaction.guild.id)
-    conn.execute(
-        "INSERT INTO warnings (user_id, moderator_id, reason, created_at) VALUES (?, ?, ?, ?)",
-        (member.id, interaction.user.id, reason, discord.utils.utcnow().isoformat()),
-    )
-    conn.commit()
-    await send_log(
-        interaction.guild,
-        "⚠️ Warning",
-        f"{member.mention} warned by {interaction.user.mention}.\n**Reason:** {reason}",
-    )
-    await interaction.response.send_message(f"✅ Warned {member.mention}: {reason}")
-
-
-@bot.tree.command(name="warnings", description="View a member's warnings")
-@app_commands.guild_only()
-@app_commands.default_permissions(moderate_members=True)
-async def warnings_slash(interaction: discord.Interaction, member: discord.Member):
-    cur = bot.get_db(interaction.guild.id).cursor()
-    cur.execute(
-        "SELECT id, moderator_id, reason FROM warnings WHERE user_id = ? ORDER BY id DESC LIMIT 10",
-        (member.id,),
-    )
-    rows = cur.fetchall()
-    if not rows:
-        await interaction.response.send_message(f"{member.mention} has no warnings.", ephemeral=True)
-        return
-    desc = "\n".join(f"`#{wid}` {reason} (by <@{mid}>)" for wid, mid, reason in rows)
-    await interaction.response.send_message(embed=make_embed(f"Warnings • {member.display_name}", desc), ephemeral=True)
-
-
-@bot.tree.command(name="unwarn", description="Clear all warnings for a member")
-@app_commands.guild_only()
-@app_commands.default_permissions(moderate_members=True)
-async def unwarn_slash(interaction: discord.Interaction, member: discord.Member):
-    conn = bot.get_db(interaction.guild.id)
-    conn.execute("DELETE FROM warnings WHERE user_id = ?", (member.id,))
-    conn.commit()
-    await interaction.response.send_message(f"✅ Cleared warnings for {member.mention}.", ephemeral=True)
-
-
 @bot.tree.command(name="purge", description="Delete recent messages in this channel")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_messages=True)
@@ -2526,7 +2567,11 @@ async def role_slash(
     if role_err:
         await interaction.response.send_message(f"❌ {role_err}", ephemeral=True)
         return
-    if interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role:
+    if (
+        not is_guild_owner(interaction.guild, interaction.user.id)
+        and interaction.user.top_role is not None
+        and role >= interaction.user.top_role
+    ):
         await interaction.response.send_message("❌ Your highest role must be above that role.", ephemeral=True)
         return
     if action.value == "add":
@@ -2535,6 +2580,271 @@ async def role_slash(
     else:
         await member.remove_roles(role, reason=f"Role removed by {interaction.user}")
         await interaction.response.send_message(f"✅ Removed {role.mention} from {member.mention}.", ephemeral=True)
+
+
+# ================= WARN COMMAND GROUP =================
+warn_group = app_commands.Group(
+    name="warn",
+    description="Manage member warnings",
+    guild_only=True,
+    default_permissions=discord.Permissions(moderate_members=True),
+)
+
+
+@warn_group.command(name="add", description="Issue a warning to a member")
+async def warn_add(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str = "No reason provided",
+):
+    err = can_moderate_target(interaction.guild, interaction.user, member)
+    if err:
+        await interaction.response.send_message(f"❌ {err}", ephemeral=True)
+        return
+    conn = bot.get_db(interaction.guild.id)
+    cur = conn.execute(
+        "INSERT INTO warnings (user_id, moderator_id, reason, created_at) VALUES (?, ?, ?, ?)",
+        (member.id, interaction.user.id, reason, discord.utils.utcnow().isoformat()),
+    )
+    wid = cur.lastrowid
+    conn.commit()
+    total = conn.execute("SELECT COUNT(*) FROM warnings WHERE user_id = ?", (member.id,)).fetchone()[0]
+    await send_log(
+        interaction.guild,
+        "⚠️ Warning Issued",
+        f"**Warn ID:** `#{wid}`\n**Member:** {member.mention}\n"
+        f"**By:** {interaction.user.mention}\n**Reason:** {reason}\n**Total:** {total}",
+    )
+    await interaction.response.send_message(f"⚠️ Warned {member.mention} (`#{wid}`, total: **{total}**): {reason}")
+
+
+@warn_group.command(name="list", description="View warnings for a member")
+async def warn_list(interaction: discord.Interaction, member: discord.Member):
+    cur = bot.get_db(interaction.guild.id).cursor()
+    cur.execute(
+        "SELECT id, moderator_id, reason, created_at FROM warnings WHERE user_id = ? ORDER BY id DESC LIMIT 15",
+        (member.id,),
+    )
+    rows = cur.fetchall()
+    if not rows:
+        await interaction.response.send_message(f"{member.mention} has no warnings.", ephemeral=True)
+        return
+    lines = [
+        f"`#{wid}` — {reason} *(by <@{mid}>, {ts[:10]})*"
+        for wid, mid, reason, ts in rows
+    ]
+    await interaction.response.send_message(
+        embed=make_embed(f"Warnings • {member.display_name}", "\n".join(lines)),
+        ephemeral=True,
+    )
+
+
+@warn_group.command(name="remove", description="Remove a single warning by ID")
+async def warn_remove(interaction: discord.Interaction, warn_id: int):
+    conn = bot.get_db(interaction.guild.id)
+    cur = conn.execute("DELETE FROM warnings WHERE id = ?", (warn_id,))
+    conn.commit()
+    if cur.rowcount == 0:
+        await interaction.response.send_message(f"❌ Warning `#{warn_id}` not found.", ephemeral=True)
+        return
+    await send_log(
+        interaction.guild,
+        "✅ Warning Removed",
+        f"Warning `#{warn_id}` removed by {interaction.user.mention}.",
+    )
+    await interaction.response.send_message(f"✅ Removed warning `#{warn_id}`.", ephemeral=True)
+
+
+@warn_group.command(name="clear", description="Clear all warnings for a member")
+async def warn_clear(interaction: discord.Interaction, member: discord.Member):
+    conn = bot.get_db(interaction.guild.id)
+    cur = conn.execute("DELETE FROM warnings WHERE user_id = ?", (member.id,))
+    conn.commit()
+    await send_log(
+        interaction.guild,
+        "🧹 Warnings Cleared",
+        f"Cleared **{cur.rowcount}** warning(s) for {member.mention} (by {interaction.user.mention}).",
+    )
+    await interaction.response.send_message(
+        f"✅ Cleared **{cur.rowcount}** warning(s) for {member.mention}.",
+        ephemeral=True,
+    )
+
+
+bot.tree.add_command(warn_group)
+
+
+# ================= FORCED NICKNAME COMMAND GROUP =================
+forcenick_group = app_commands.Group(
+    name="forcenick",
+    description="Lock or unlock a member's nickname",
+    guild_only=True,
+    default_permissions=discord.Permissions(manage_nicknames=True),
+)
+
+
+@forcenick_group.command(name="set", description="Force a member's nickname so they cannot change it")
+async def fn_set(interaction: discord.Interaction, member: discord.Member, nickname: str):
+    err = can_moderate_target(interaction.guild, interaction.user, member)
+    if err:
+        await interaction.response.send_message(f"❌ {err}", ephemeral=True)
+        return
+    nick = nickname.strip()[:32]
+    if not nick:
+        await interaction.response.send_message("Nickname cannot be empty.", ephemeral=True)
+        return
+    conn = bot.get_db(interaction.guild.id)
+    conn.execute(
+        "INSERT INTO forced_nicks (user_id, nickname) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET nickname = excluded.nickname",
+        (member.id, nick),
+    )
+    conn.commit()
+    try:
+        await member.edit(nick=nick, reason=f"Forced nickname set by {interaction.user}")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.response.send_message(f"⚠️ Saved lock, but couldn't update nickname now: {exc}", ephemeral=True)
+        return
+    await send_log(
+        interaction.guild,
+        "🔒 Forced Nickname Set",
+        f"{member.mention} locked to **`{nick}`** by {interaction.user.mention}.",
+    )
+    await interaction.response.send_message(f"🔒 {member.mention}'s nickname is now locked to **`{nick}`**.", ephemeral=True)
+
+
+@forcenick_group.command(name="remove", description="Remove a member's forced nickname lock")
+async def fn_remove(interaction: discord.Interaction, member: discord.Member, reset_nick: bool = False):
+    conn = bot.get_db(interaction.guild.id)
+    cur = conn.execute("DELETE FROM forced_nicks WHERE user_id = ?", (member.id,))
+    conn.commit()
+    if cur.rowcount == 0:
+        await interaction.response.send_message(f"{member.mention} does not have a forced nickname.", ephemeral=True)
+        return
+    if reset_nick:
+        try:
+            await member.edit(nick=None, reason=f"Forced nickname removed by {interaction.user}")
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    await send_log(
+        interaction.guild,
+        "🔓 Forced Nickname Removed",
+        f"Unlocked nickname for {member.mention} (by {interaction.user.mention}).",
+    )
+    await interaction.response.send_message(f"🔓 Removed forced nickname lock from {member.mention}.", ephemeral=True)
+
+
+@forcenick_group.command(name="list", description="List all members with forced nicknames")
+async def fn_list(interaction: discord.Interaction):
+    cur = bot.get_db(interaction.guild.id).cursor()
+    cur.execute("SELECT user_id, nickname FROM forced_nicks")
+    rows = cur.fetchall()
+    if not rows:
+        await interaction.response.send_message("No forced nicknames active in this server.", ephemeral=True)
+        return
+    desc = "\n".join(f"• <@{uid}> → **`{nick}`**" for uid, nick in rows[:25])
+    await interaction.response.send_message(embed=make_embed("Forced Nicknames", desc), ephemeral=True)
+
+
+bot.tree.add_command(forcenick_group)
+
+
+# ================= CHANNEL LOCK, SLOWMODE & NICK =================
+@bot.tree.command(name="lock", description="Lock a channel so @everyone cannot send messages")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_channels=True)
+async def lock_slash(
+    interaction: discord.Interaction,
+    channel: Optional[discord.TextChannel] = None,
+    reason: str = "Channel locked by moderator",
+):
+    target = channel or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        await interaction.response.send_message("Run this in or select a text channel.", ephemeral=True)
+        return
+    overwrite = target.overwrites_for(interaction.guild.default_role)
+    overwrite.send_messages = False
+    try:
+        await target.set_permissions(interaction.guild.default_role, overwrite=overwrite, reason=reason)
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.response.send_message(f"❌ Could not lock {target.mention}: {exc}", ephemeral=True)
+        return
+    await send_log(
+        interaction.guild,
+        "🔒 Channel Locked",
+        f"{target.mention} locked by {interaction.user.mention}.\n**Reason:** {reason}",
+    )
+    await interaction.response.send_message(f"🔒 Locked {target.mention}.")
+
+
+@bot.tree.command(name="unlock", description="Unlock a channel so @everyone can send messages again")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_channels=True)
+async def unlock_slash(
+    interaction: discord.Interaction,
+    channel: Optional[discord.TextChannel] = None,
+    reason: str = "Channel unlocked by moderator",
+):
+    target = channel or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        await interaction.response.send_message("Run this in or select a text channel.", ephemeral=True)
+        return
+    overwrite = target.overwrites_for(interaction.guild.default_role)
+    overwrite.send_messages = None
+    try:
+        await target.set_permissions(interaction.guild.default_role, overwrite=overwrite, reason=reason)
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.response.send_message(f"❌ Could not unlock {target.mention}: {exc}", ephemeral=True)
+        return
+    await send_log(
+        interaction.guild,
+        "🔓 Channel Unlocked",
+        f"{target.mention} unlocked by {interaction.user.mention}.\n**Reason:** {reason}",
+    )
+    await interaction.response.send_message(f"🔓 Unlocked {target.mention}.")
+
+
+@bot.tree.command(name="slowmode", description="Set or disable slowmode in a text channel (0 to disable)")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_channels=True)
+async def slowmode_slash(
+    interaction: discord.Interaction,
+    seconds: app_commands.Range[int, 0, 21600],
+    channel: Optional[discord.TextChannel] = None,
+):
+    target = channel or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        await interaction.response.send_message("Run this in or select a text channel.", ephemeral=True)
+        return
+    try:
+        await target.edit(slowmode_delay=seconds, reason=f"Slowmode set by {interaction.user}")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.response.send_message(f"❌ Could not set slowmode: {exc}", ephemeral=True)
+        return
+    msg = f"⏱️ Slowmode disabled in {target.mention}." if seconds == 0 else f"⏱️ Slowmode set to **{seconds}s** in {target.mention}."
+    await interaction.response.send_message(msg)
+
+
+@bot.tree.command(name="nick", description="Change or reset a member's nickname (without locking it)")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_nicknames=True)
+async def nick_slash(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    nickname: Optional[str] = None,
+):
+    err = can_moderate_target(interaction.guild, interaction.user, member)
+    if err:
+        await interaction.response.send_message(f"❌ {err}", ephemeral=True)
+        return
+    new_nick = nickname.strip()[:32] if nickname else None
+    try:
+        await member.edit(nick=new_nick, reason=f"Nickname changed by {interaction.user}")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        await interaction.response.send_message(f"❌ Could not change nickname: {exc}", ephemeral=True)
+        return
+    txt = f"Reset {member.mention}'s nickname." if new_nick is None else f"Changed {member.mention}'s nickname to **`{new_nick}`**."
+    await interaction.response.send_message(f"✅ {txt}", ephemeral=True)
 
 
 if __name__ == "__main__":
